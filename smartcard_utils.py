@@ -49,7 +49,6 @@ class Smartcard:
             total_ret += bytes(ret)
         if not (sw1 == 0x90 and sw2 == 0x00):
             if sw1 == 0x91:
-                # print('refresh needed')
                 self.refresh_needed = sw2
                 if self.refresh_event is not None:
                     self.refresh_event.set()

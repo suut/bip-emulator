@@ -12,7 +12,7 @@ import socket
 
 from enum import IntEnum, Enum, auto
 
-from tlv_utils import parse_tag, parse_tags, parse_length, parse_comprehension_tlv_tag, encode_tlv, CTLV
+from tlv_utils import parse_tag, parse_tags, parse_length, parse_comprehension_tlv_tag, encode_tlv, CTLV, format_tags
 from smartcard_utils import APDUException, Smartcard, es10x
 
 import asyncio
@@ -317,7 +317,7 @@ LocationStatus = CTLV.make_type('LocationStatus', 0x1B, True, {'status': (0, 1, 
 TrackingAreaIdentification = CTLV.make_type('TrackingAreaIdentification', 0x7D, False, {'mcc_mnc': (0, 3, bytes), 'tac': (3, ..., bytes)})  # type: ignore
 UpdateAttachRegistrationType = CTLV.make_type('UpdateAttachRegistrationType', 0x74, False, {'type': (0, 1, int)})  # type: ignore
 RejectionCauseCode = CTLV.make_type('RejectionCauseCode', 0x75, False, {'code': (0, 1, int)})  # type: ignore
-AccessTechnology = CTLV.make_type('AccessTechnology', 0x3F, False, {'technologies': (0, ..., bytes)})
+AccessTechnology = CTLV.make_type('AccessTechnology', 0x3F, False, {'technologies': (0, ..., bytes)})  # type: ignore
 
 class NetworkType(Enum):
     disconnected = auto()
@@ -1251,6 +1251,94 @@ def get_euicc_info(cla):
 
     has_iot_specific_metadata_support = bitstring[26] == '1'
 
+eim_id_types = ['OID', 'FQDN', 'proprietary']
+
+def get_eim_configuration_data(cla):
+    """
+    ISD-R must be selected
+    """
+
+    tags = parse_tags(es10x(sc, cla, bytes.fromhex('BF5500'), max_command_data=max_command_data))
+
+    # 80 312e332e362e312e342e312e33313734362e312e3830302e31302e312e322e312e35
+    # 81 65696d2d7072696d652e65752e7461632e7468616c6573636c6f75642e696f
+    # 82 01
+    # 83 00
+    # 84 01
+    # a5
+    #   a0
+    #     30
+    #       06 2a8648ce3d0201
+    #       06 2a8648ce3d030107
+    #     03 0004d4a1ef7d9160587caa6416374d1db8359ba733bae6c8a87b6e200ee1fc1ae8b2fd2d5f17dcd4bb27328708c8540dc5df103e5c5d532addda6258bde5e8b01c24
+    # a6
+    #   a0
+    #     30
+    #       06 2a8648ce3d0201
+    #       06 2a8648ce3d030107
+    #     03 00048683079ff530fbad279a5fcd7b2a0d27a4627a88e775a55d92296d9e97e0a87395cc8e88c63ab0e26c91cbcba9d290f92318c2e6bf9b155bfdd642fe2ce0c72c
+    # 87 03f8
+    # 88 81370f5125d0b1d408d4c3b232e6d25e795bebfb
+    # 89
+
+    # logger.debug('%s', repr(tags))
+
+    if tags[b'\xBF\x55'][0][b'\xA0'][0]:
+        for i, eim in enumerate(tags[b'\xBF\x55'][0][b'\xA0'][0][b'\x30'], start=1):
+            eim_id = eim[b'\x80'][0].decode('utf-8')
+            eim_fqdn = eim[b'\x81'][0].decode('utf-8') if b'\x81' in eim else None
+            eim_id_type = int.from_bytes(eim[b'\x82'][0], byteorder='big') if b'\x82' in eim else None
+            counter_value = int.from_bytes(eim[b'\x83'][0], byteorder='big', signed=True) if b'\x83' in eim else None
+            association_token = int.from_bytes(eim[b'\x84'][0], byteorder='big', signed=True) if b'\x84' in eim else None
+            eim_public_key = None
+            eim_certificate = None
+            if b'\xa5' in eim:
+                if b'\xa0' in eim[b'\xa5'][0]:
+                    eim_public_key = eim[b'\xa5'][0][b'\xa0'][0]
+                elif b'\xa1' in eim[b'\xa5'][0]:
+                    eim_certificate = eim[b'\xa5'][0][b'\xa1'][0]
+            trusted_eim_pk_tls = None
+            trusted_certificate_tls = None
+            if b'\xa6' in eim:
+                if b'\xa0' in eim[b'\xa6'][0]:
+                    trusted_eim_pk_tls = eim[b'\xa6'][0][b'\xa0'][0]
+                elif b'\xa1' in eim[b'\xa6'][0]:
+                    trusted_certificate_tls = eim[b'\xa6'][0][b'\xa1'][0]
+            eim_supported_protocol = eim[b'\x87'][0] if b'\x87' in eim else b'\x00\x00'
+            unused_bits = eim_supported_protocol[0]
+            bitstring = '{:b}'.format(int.from_bytes(eim_supported_protocol[1:], byteorder='big') >> unused_bits).ljust(5, '0')
+            eim_retrieve_https = bitstring[0] == '1'
+            eim_retrieve_coaps = bitstring[1] == '1'
+            eim_inject_https = bitstring[2] == '1'
+            eim_inject_coaps = bitstring[3] == '1'
+            eim_proprietary = bitstring[4] == '1'
+
+            euicc_ci_pkid = eim[b'\x88'][0] if b'\x88' in eim else None
+            indirect_profile_download = b'\x89' in eim
+            esipa_proprietary_protocol_information = eim[b'\xAA'][0] if b'\xAA' in eim else None
+
+            logger.info('eIM %d:', i)
+            logger.info('\teIM ID: %s', eim_id)
+            logger.info('\teIM FQDN: %s', eim_fqdn)
+            logger.info('\teIM ID type: %s', eim_id_types[eim_id_type-1] if eim_id_type else None)
+            logger.info('\teIM initial counter value: %s', counter_value)
+            logger.info('\teIM association token: %s', association_token)
+            logger.info('\teIM public key: %s', '...' if eim_public_key is not None else None)
+            logger.info('\teIM certificate: %s', '...' if eim_certificate is not None else None)
+            logger.info('\tTrusted eIM PK TLS: %s', '...' if trusted_eim_pk_tls is not None else None)
+            logger.info('\tTrusted certificate TLS: %s', '...' if trusted_certificate_tls is not None else None)
+            logger.info('\teIM supported protocol: retrieve HTTPS: %s', eim_retrieve_https)
+            logger.info('\teIM supported protocol: retrieve CoAPS: %s', eim_retrieve_coaps)
+            logger.info('\teIM supported protocol: inject HTTPS: %s', eim_inject_https)
+            logger.info('\teIM supported protocol: inject CoAPS: %s', eim_inject_coaps)
+            logger.info('\teIM supported protocol: proprietary: %s', eim_proprietary)
+            logger.info('\teUICC CI PKId: %s', euicc_ci_pkid.hex() if euicc_ci_pkid is not None else None)
+            logger.info('\tIndirect profile download: %s', indirect_profile_download)
+            logger.info('\tesIPA proprietary protocol information: %s', esipa_proprietary_protocol_information)
+
+    else:
+        logger.error('No associated eIM')
+
 def enable_ipae(cla):
     """
     ISD-R must be selected
@@ -1258,7 +1346,6 @@ def enable_ipae(cla):
     tags = parse_tags(es10x(sc, cla, bytes.fromhex('BF420480020780'), max_command_data=max_command_data))
     if tags[b'\xbf\x42'][0][b'\x80'][0] != b'\x00':
         logger.error('IPAe activation failed')
-        sys.exit(1)
     else:
         logger.info('IPAe activation successful')
 
@@ -1320,7 +1407,7 @@ def send_terminal_capability():
     data += encode_tlv(b'\x83', b'\x0F')  # SGP.22 LPAd supported, LUIe based on SCWS supported
     data += encode_tlv(b'\x84', b'\x01')  # SGP.32 IPAd supported
     sc.transmit(cla=0x80, ins=0xAA, p1=0x00, p2=0x00, data=encode_tlv(b'\xA9', data))
-
+    # AT+CSIM=20,"80AA000005A903840101"
 
 def parse_iccid(iccid: bytes) -> str:
     return ''.join(f'{x:02X}'[::-1] for x in iccid).rstrip('F')
@@ -1585,7 +1672,7 @@ class CLIArgumentParser(argparse.ArgumentParser):
 
 
 async def cli():
-    global network_type, profile_switch_requested, profile_state_changed, network_reject_scheduled
+    global network_type, profile_switch_requested, profile_state_changed, network_reject_scheduled, imei
 
     cli_parser = CLIArgumentParser(prog='', description='Modem emulator', exit_on_error=False, add_help=False, color=False)
     subparsers = cli_parser.add_subparsers(dest='command')
@@ -1608,6 +1695,8 @@ async def cli():
     reject_parser.add_argument('--after-profile-state-change', action='store_true', help='Schedule the network rejection after a profile state change')
     connect_parser = network_subparsers.add_parser('connect', exit_on_error=False, color=False, help='Connect to the network')
     status_parser = network_subparsers.add_parser('status', exit_on_error=False, color=False, help='Get the current network status')
+    imei_parser = network_subparsers.add_parser('imei', exit_on_error=False, color=False, help='Change the IMEI', epilog='This is useful for testing if the IPAe will poll on IMEI changes')
+    imei_parser.add_argument('imei_value', metavar='IMEI', help='The new IMEI value')
     while True:
         await cli_line_available_event.wait()
         cli_line_available_event.clear()
@@ -1647,12 +1736,31 @@ async def cli():
                     return
                 case 'network':
                     match args.network_command:
+                        case 'imei':
+                            if len(args.imei_value) != 15 or not all(c in '0123456789' for c in args.imei_value):
+                                print_screen('The IMEI must be a 15 digits string')
+                            else:
+                                imei = args.imei_value
+                                print_screen('Resetting the card to take the new IMEI value into account')
+                                card_reset_event.set()
                         case 'reject':
                             if args.after_profile_state_change:
                                 logger.info('Scheduling a network rejection event after a profile state change')
                                 network_reject_scheduled = True
                             else:
-                                print_screen('Not implemented')
+                                logger.info('Sending a network rejection event')
+                                await waiting_for_refresh.wait()
+                                update_location_no_service()
+                                network_type = NetworkType.disconnected
+                                data = bytearray()
+                                data += EventList([Event.NETWORK_REJECTION], cr=False)
+                                data += DeviceIdentities(source=DeviceIdentity.NETWORK, destination=DeviceIdentity.UICC,
+                                                         cr=False)
+                                data += TrackingAreaIdentification(location.tai, cr=False)
+                                data += AccessTechnology([ACT.EUTRAN], cr=False)
+                                data += UpdateAttachRegistrationType(type=RegistrationType.EPS_ATTACH, cr=False)
+                                data += RejectionCauseCode(code=RegistrationRejectionCode.PLMN_NOT_ALLOWED, cr=False)
+                                await send_event(data)
                         case 'status':
                             if network_type is not NetworkType.disconnected:
                                 print_screen('Connected to the network, network type', network_friendly_names[network_type])
@@ -1661,6 +1769,16 @@ async def cli():
                             print_screen('IMEI:', imei)
                             if network_type is NetworkType.eutran:
                                 print_screen('Operator:', location.mcc, location.mnc)
+                                print_screen('TAC:', location.tac)
+                                print_screen('Cell ID:', location.cell_id)
+                                print_screen('MME group ID:', location.mme_group_id)
+                                print_screen('MME code:', location.mme_code)
+                                print_screen('eNB ID:', location.enb_id)
+                                print_screen('TMSI:', location.m_tmsi)
+                                print_screen('GUTI:', location.guti.hex().upper())
+                                print_screen('TAI:', location.tai.hex().upper())
+                                print_screen('ECI:', location.eci.hex().upper())
+                                print_screen('PLMN:', location.mcc_mnc.hex().upper())
                         case 'disconnect':
                             if network_type is NetworkType.disconnected:
                                 print_screen('Already disconnected')
@@ -1738,9 +1856,16 @@ async def main():
 
         try:
             send_terminal_capability()
+
             cla_isdr = open_logical_channel()
             cla_ipae = open_logical_channel()
+
             is_sgp22, is_sgp32 = select_isd_r(cla_isdr)
+
+            # out = parse_tags(es10x(sc, cla_isdr, bytes.fromhex('bf6404820201FE'), max_command_data=max_command_data))
+            # out = parse_tags(es10x(sc, cla_isdr, bytes.fromhex('bf57820116a08201123082010e8022312e332e362e312e342e312e33313734362e312e3830302e31302e312e322e312e35811f65696d2d7072696d652e65752e7461632e7468616c6573636c6f75642e696f8201018301018401ffa55ba059301306072a8648ce3d020106082a8648ce3d03010703420004d4a1ef7d9160587caa6416374d1db8359ba733bae6c8a87b6e200ee1fc1ae8b2fd2d5f17dcd4bb27328708c8540dc5df103e5c5d532addda6258bde5e8b01c24a65ba059301306072a8648ce3d020106082a8648ce3d030107034200048683079ff530fbad279a5fcd7b2a0d27a4627a88e775a55d92296d9e97e0a87395cc8e88c63ab0e26c91cbcba9d290f92318c2e6bf9b155bfdd642fe2ce0c72c870204f08900'), max_command_data=max_command_data))
+            # logger.debug('%s', format_tags(out))
+
             if profile_switch_requested:
                 logger.info('Profile switch requested, switching to %s', parse_iccid(profile_switch_requested))
                 result = switch_profile(cla_isdr, profile_switch_requested)
@@ -1749,10 +1874,14 @@ async def main():
                     logger.info('Resetting the card after successful profile switch')
                     continue  # reset the card
             get_euicc_info(cla_isdr)
+
+            get_eim_configuration_data(cla_isdr)
+
             try:
                 get_profiles(cla_isdr)
             except BaseException as e:
                 logger.error('Exception when listing profiles', exc_info=e)
+
             newly_active_profile = None
             for profile in profiles:
                 if profile.enabled:
@@ -1761,22 +1890,23 @@ async def main():
             if newly_active_profile is not None and currently_active_profile is not None and currently_active_profile != newly_active_profile:
                 profile_changed = True
             currently_active_profile = newly_active_profile
+            is_sgp32 = True
             if is_sgp32:
                 enable_ipae(cla_isdr)
                 try:
                     select_ipae(cla_ipae)  # Thales only
                     logger.info('Thales SIM detected')
                     is_thales = True
-                except APDUException as e:
+                    try:
+                        get_ipae_version(cla_ipae)
+                    except APDUException:
+                        logger.warning('IPAe busy')
+
+                except APDUException:
                     logger.warning('Not a Thales SIM')
-                try:
-                    get_ipae_version(cla_ipae)
-                except APDUException as e:
-                    logger.warning('IPAe busy')
 
         except APDUException:
             logger.error('SIM does not appear to be a SGP.22/SGP.32 eUICC')
-
 
         usim_aid = get_usim_aid()
         if not usim_aid:
