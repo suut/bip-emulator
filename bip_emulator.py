@@ -467,8 +467,11 @@ def send_terminal_profile():
     sc.transmit(cla=0x80, ins=0x10, p1=0x00, p2=0x00, data=profile)
 
 
-def send_status():
-    sc.transmit(cla=0x80, ins=0xF2, p1=0x01, p2=0xC)
+def send_status(initialized = None):
+    p1 = 0x00
+    if initialized is not None:
+        p1 = 0x01 if initialized else 0x02
+    sc.transmit(cla=0x80, ins=0xF2, p1=0x01 if initialized else 0x00, p2=0xC)
 
 
 
@@ -505,7 +508,7 @@ class Timer:
             return 0
 
         if self.running:
-            return max(0, self.timer_value - (time() - self.start_time))
+            return max(0, int(self.timer_value - (time() - self.start_time)))
         else:
             return self.timer_value
 
@@ -1057,45 +1060,61 @@ def process_proactive_command(ret: bytes):
                 if channel is None:
                     raise CommandDataNotUnderstood()
                 logger.debug('calling write')
-                channel.write(tags[ChannelData].data, tags[CommandDetails].command_data & 0x01)
-                data = bytearray()
-                data += tags[CommandDetails]
-                data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
-                data += Result(result=ResultCode.COMMAND_PERFORMED_SUCCESSFULLY)
-                sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
+                try:
+                    channel.write(tags[ChannelData].data, tags[CommandDetails].command_data & 0x01)
+                except AssertionError:  # TODO: use an actual exception
+                    logger.error('The SIM is sending data too fast')
+                    data = bytearray()
+                    data += tags[CommandDetails]
+                    data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
+                    data += Result(result=ResultCode.TERMINAL_CURRENTLY_UNABLE_TO_PROCESS_COMMAND)
+                    sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
+                else:
+                    data = bytearray()
+                    data += tags[CommandDetails]
+                    data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
+                    data += Result(result=ResultCode.COMMAND_PERFORMED_SUCCESSFULLY)
+                    sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
             case Command.RECEIVE_DATA:
                 logger.info('Got RECEIVE DATA command')
-                assert DeviceIdentity.CHANNEL + 1 <= tags[DeviceIdentities].destination <= DeviceIdentity.CHANNEL + 7
-                channel_id = tags[DeviceIdentities].destination - DeviceIdentity.CHANNEL
-                channel = channels[channel_id - 1]
-                if channel is None:
-                    raise CommandDataNotUnderstood()
-                if isinstance(channel, UDPChannel):
-                    requested_length = tags[ChannelDataLength].length
-                    with channel.read_lock:
-                        if not channel.datagrams:
-                            # nothing yet, the card is too eager
-                            raise CommandCannotBeProcessedCurrently()
-                        to_send = channel.datagrams[0][:requested_length]
-                        if len(channel.datagrams[0]) == requested_length:
-                            channel.datagrams.pop(0)
-                            remaining = 0
-                        else:
-                            remaining = len(channel.datagrams[0]) - requested_length
-                            channel.datagrams[0] = channel.datagrams[0][requested_length:]
+                if not (DeviceIdentity.CHANNEL + 1 <= tags[DeviceIdentities].destination <= DeviceIdentity.CHANNEL + 7):
+                    logger.error('The SIM did not specify a correct channel')
+                    data = bytearray()
+                    data += tags[CommandDetails]
+                    data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
+                    data += Result(result=ResultCode.TERMINAL_CURRENTLY_UNABLE_TO_PROCESS_COMMAND)
+                    sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
                 else:
-                    requested_length = tags[ChannelDataLength].length
-                    to_send = channel.recv_buffer[:requested_length]
-                    remaining = len(channel.recv_buffer) - requested_length
-                    channel.recv_buffer = channel.recv_buffer[requested_length:]
-                logger.debug('remaining length: %d', remaining)
-                data = bytearray()
-                data += tags[CommandDetails]
-                data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
-                data += Result(result=ResultCode.COMMAND_PERFORMED_SUCCESSFULLY)
-                data += ChannelData(to_send)
-                data += ChannelDataLength(bytes((min(255, remaining),)))
-                sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
+                    channel_id = tags[DeviceIdentities].destination - DeviceIdentity.CHANNEL
+                    channel = channels[channel_id - 1]
+                    if channel is None:
+                        raise CommandDataNotUnderstood()
+                    if isinstance(channel, UDPChannel):
+                        requested_length = tags[ChannelDataLength].length
+                        with channel.read_lock:
+                            if not channel.datagrams:
+                                # nothing yet, the card is too eager
+                                raise CommandCannotBeProcessedCurrently()
+                            to_send = channel.datagrams[0][:requested_length]
+                            if len(channel.datagrams[0]) == requested_length:
+                                channel.datagrams.pop(0)
+                                remaining = 0
+                            else:
+                                remaining = len(channel.datagrams[0]) - requested_length
+                                channel.datagrams[0] = channel.datagrams[0][requested_length:]
+                    else:
+                        requested_length = tags[ChannelDataLength].length
+                        to_send = channel.recv_buffer[:requested_length]
+                        remaining = len(channel.recv_buffer) - requested_length
+                        channel.recv_buffer = channel.recv_buffer[requested_length:]
+                    logger.debug('remaining length: %d', remaining)
+                    data = bytearray()
+                    data += tags[CommandDetails]
+                    data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
+                    data += Result(result=ResultCode.COMMAND_PERFORMED_SUCCESSFULLY)
+                    data += ChannelData(to_send)
+                    data += ChannelDataLength(bytes((min(255, remaining),)))
+                    sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
             case Command.REFRESH:
                 logger.info('Processing REFRESH (%s)', f'{tags[CommandDetails].command_data:02X}')
                 if tags[CommandDetails].command_data in (0x04, 0x09):
@@ -1109,6 +1128,18 @@ def process_proactive_command(ret: bytes):
                     data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
                     data += Result(result=ResultCode.COMMAND_PERFORMED_SUCCESSFULLY)
                     sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
+                elif tags[CommandDetails].command_data == 0x00:  # NAA initialization
+                    logger.info('NAA Initialization and Full File Change Notification')
+                    # send the status with initialization complete
+                    # send_status(False)
+                    # sc.transmit(cla=0x00, ins=0xA4, p1=0x04, p2=0x4C, data=usim_aid)
+                    sc.transmit(cla=0x00, ins=0xA4, p1=0x04, p2=0x0C, data=usim_aid)
+                    send_status(True)
+                    data = bytearray()
+                    data += tags[CommandDetails]
+                    data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
+                    data += Result(result=ResultCode.REFRESH_PERFORMED_WITH_ADDITIONAL_EFS_READ)
+                    sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
                 else:
                     raise CommandDataNotUnderstood()
             case Command.SET_UP_MENU:
@@ -1118,7 +1149,13 @@ def process_proactive_command(ret: bytes):
                 data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
                 data += Result(result=ResultCode.COMMAND_PERFORMED_SUCCESSFULLY)
                 sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
-
+            case Command.MORE_TIME:
+                logger.info('Processing MORE TIME')
+                data = bytearray()
+                data += tags[CommandDetails]
+                data += DeviceIdentities(source=DeviceIdentity.TERMINAL, destination=DeviceIdentity.UICC)
+                data += Result(result=ResultCode.COMMAND_PERFORMED_SUCCESSFULLY)
+                sc.transmit(cla=0x80, ins=0x14, p1=0x00, p2=0x00, data=data)
             case cmd:
                 logger.warning(f'Unhandled proactive command {Command(cmd).name}')
                 raise CommandTypeNotUnderstood()
@@ -1219,10 +1256,17 @@ def get_euicc_info(cla):
 
     if is_sgp32:
         ipa_mode = ipa_modes[tags[b'\x90'][0][0]]
-        sgp32_version = ', '.join('.'.join(map(str, ver)) for ver in tags[b'\xb4'][0][b'\xa0'][0][b'\x04'])
-        ecall_supported = b'\x81' in tags[b'\xb4'][0]
-        fallback_supported = b'\x82' in tags[b'\xb4'][0]
-        fallback_allowed_update_supported = b'\x83' in tags[b'\xb4'][0]
+        if b'\xb4' in tags:
+            sgp32_version = ', '.join('.'.join(map(str, ver)) for ver in tags[b'\xb4'][0][b'\xa0'][0][b'\x04'])
+            ecall_supported = b'\x81' in tags[b'\xb4'][0]
+            fallback_supported = b'\x82' in tags[b'\xb4'][0]
+            fallback_allowed_update_supported = b'\x83' in tags[b'\xb4'][0]
+        else:
+            logger.error('the EuiccInfo2 structure does not contain all required information, non-compliant card')
+            sgp32_version = ''
+            ecall_supported = False
+            fallback_supported = False
+            fallback_allowed_update_supported = False
 
     logger.info('SGP.22 version: %s', sgp22_version)
     logger.info('Base eUICC Profile package version: %s', profile_version)
@@ -1350,7 +1394,7 @@ def enable_ipae(cla):
         logger.info('IPAe activation successful')
 
 
-def select_isd_r(cla) -> tuple[bool, bool]:
+def select_isd_r(cla) -> tuple[bool, bool, bool]:
     global max_command_data
     ISD_R_AID = bytes.fromhex('A0000005591010FFFFFFFF8900000100')
     fci = parse_tags(sc.transmit(cla=cla, ins=0xA4, p1=0x04, p2=0x00, data=ISD_R_AID, le=0))
@@ -1373,6 +1417,8 @@ def select_isd_r(cla) -> tuple[bool, bool]:
         logger.info('LPAe using CAT supported: %s', lpae_cat_supported)
         logger.info('LPAe using SCWS supported: %s', lpae_scws_supported)
 
+    has_ipae = False
+
     if not sgp32:
         logger.warning('No SGP.32 support')
         max_command_data = 255
@@ -1381,15 +1427,16 @@ def select_isd_r(cla) -> tuple[bool, bool]:
         max_command_data = int.from_bytes(fci[b'\x6f'][0][b'\xa5'][0][b'\x9f\x65'][0], byteorder='big')
 
         bitstring = fci[b'\x6F'][0][b'\xE1'][0][b'\x80'][0]
+        logger.debug('ISDRProprietaryApplicationTemplateIoT.euiccConfiguration = %s', bitstring.hex())
         unused_bits = bitstring[0]
         value = int.from_bytes(bitstring[1:], byteorder='big') >> unused_bits
-        value = f'{value:b}'.ljust(2, '0')
-        ipae_supported = value[0] == '1'
+        value = f'{value:b}'.rjust(2, '0')
+        has_ipae = ipae_supported = value[0] == '1'
         profile_enabled = value[1] == '1'
         logger.info('IPAe supported: %s', ipae_supported)
         logger.info('Profile enabled: %s', profile_enabled)
 
-    return sgp22, sgp32
+    return sgp22, sgp32, has_ipae
 
 
 def get_ipae_version(cla):
@@ -1402,11 +1449,11 @@ def select_ipae(cla):
     sc.transmit(cla=cla, ins=0xA4, p1=0x04, p2=0x0C, data=IPAE_AID)
 
 
-def send_terminal_capability():
+def send_terminal_capability(supported=True, cla=0x00):
     data = bytearray()
-    data += encode_tlv(b'\x83', b'\x0F')  # SGP.22 LPAd supported, LUIe based on SCWS supported
-    data += encode_tlv(b'\x84', b'\x01')  # SGP.32 IPAd supported
-    sc.transmit(cla=0x80, ins=0xAA, p1=0x00, p2=0x00, data=encode_tlv(b'\xA9', data))
+    data += encode_tlv(b'\x83', b'\x0F' if supported else b'\x00')  # SGP.22 LPAd supported, LUIe based on SCWS supported
+    data += encode_tlv(b'\x84', b'\x01' if supported else b'\x00')  # SGP.32 IPAd supported
+    sc.transmit(cla=0x80|cla, ins=0xAA, p1=0x00, p2=0x00, data=encode_tlv(b'\xA9', data))
     # AT+CSIM=20,"80AA000005A903840101"
 
 def parse_iccid(iccid: bytes) -> str:
@@ -1538,7 +1585,7 @@ def get_profiles(cla: int):
                 notification_event_bitstring = '{:b}'.format(int.from_bytes(notification_event_raw[1:], byteorder='big') >> unused_bits).ljust(4, '0')
                 notification_events_list = []
                 for j in range(4):
-                    if notification_event_bitstring[i] == '1':
+                    if notification_event_bitstring[j] == '1':
                         notification_events_list.append(notification_event_names[j])
                 notification_events = ', '.join(notification_events_list)
                 sm_dp_plus_server = profile[b'\xB6'][0][b'\x30'][0][b'\x81'][0].decode('utf-8')
@@ -1827,10 +1874,11 @@ async def cli():
 
 cla_ipae: int|None = None
 cla_isdr: int|None = None
-is_sgp22 = False
-is_sgp32 = False
+is_sgp22: bool = False
+is_sgp32: bool = False
 profile_switch_requested: bytes|None = None
 network_reject_scheduled: bool = False
+usim_aid: bytes|None = None
 
 pin_names = {0x01: 'PIN1', 0x02: 'PIN2', 0x03: 'PIN3', 0x04: 'PIN4',
              0x05: 'PIN5', 0x06: 'PIN6', 0x07: 'PIN7', 0x08: 'PIN8',
@@ -1841,7 +1889,7 @@ pin_names = {0x01: 'PIN1', 0x02: 'PIN2', 0x03: 'PIN3', 0x04: 'PIN4',
              0x8C: 'ADM8', 0x8D: 'ADM9', 0x8E: 'ADM10'}
 
 async def main():
-    global negotiated_poll_interval, is_thales, cla_ipae, cla_isdr, has_5g, is_sgp22, is_sgp32, profile_switch_requested, network_type, network_reject_scheduled
+    global negotiated_poll_interval, is_thales, cla_ipae, cla_isdr, has_5g, is_sgp22, is_sgp32, profile_switch_requested, network_type, network_reject_scheduled, usim_aid
 
     asyncio.get_running_loop().set_exception_handler(exc_handler)
 
@@ -1860,7 +1908,7 @@ async def main():
             cla_isdr = open_logical_channel()
             cla_ipae = open_logical_channel()
 
-            is_sgp22, is_sgp32 = select_isd_r(cla_isdr)
+            is_sgp22, is_sgp32, has_ipae = select_isd_r(cla_isdr)
 
             # out = parse_tags(es10x(sc, cla_isdr, bytes.fromhex('bf6404820201FE'), max_command_data=max_command_data))
             # out = parse_tags(es10x(sc, cla_isdr, bytes.fromhex('bf57820116a08201123082010e8022312e332e362e312e342e312e33313734362e312e3830302e31302e312e322e312e35811f65696d2d7072696d652e65752e7461632e7468616c6573636c6f75642e696f8201018301018401ffa55ba059301306072a8648ce3d020106082a8648ce3d03010703420004d4a1ef7d9160587caa6416374d1db8359ba733bae6c8a87b6e200ee1fc1ae8b2fd2d5f17dcd4bb27328708c8540dc5df103e5c5d532addda6258bde5e8b01c24a65ba059301306072a8648ce3d020106082a8648ce3d030107034200048683079ff530fbad279a5fcd7b2a0d27a4627a88e775a55d92296d9e97e0a87395cc8e88c63ab0e26c91cbcba9d290f92318c2e6bf9b155bfdd642fe2ce0c72c870204f08900'), max_command_data=max_command_data))
@@ -1890,9 +1938,12 @@ async def main():
             if newly_active_profile is not None and currently_active_profile is not None and currently_active_profile != newly_active_profile:
                 profile_changed = True
             currently_active_profile = newly_active_profile
-            is_sgp32 = True
-            if is_sgp32:
-                enable_ipae(cla_isdr)
+            if is_sgp32 and has_ipae:
+                try:
+                    enable_ipae(cla_isdr)
+                except APDUException:
+                    logger.error('Enable IPAe request failed, trying with TERMINAL CAPABILITY')
+                    send_terminal_capability(False)
                 try:
                     select_ipae(cla_ipae)  # Thales only
                     logger.info('Thales SIM detected')
@@ -1905,8 +1956,11 @@ async def main():
                 except APDUException:
                     logger.warning('Not a Thales SIM')
 
-        except APDUException:
+        except APDUException as e:
             logger.error('SIM does not appear to be a SGP.22/SGP.32 eUICC')
+            logger.debug('Exception:', exc_info=e)
+
+        send_terminal_capability(False)
 
         usim_aid = get_usim_aid()
         if not usim_aid:
@@ -1979,6 +2033,8 @@ async def main():
                         logger.error('Unhandled network type')
         except BaseException as e:
             logger.error('Error updating location information, 4G not available?', exc_info=e)
+
+        send_status(True)
 
         send_terminal_profile()
         # initial setup:
